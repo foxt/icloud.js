@@ -1,4 +1,5 @@
 import fs from "fs";
+import { randomUUID } from "crypto";
 import { Response } from "node-fetch";
 import path from "path";
 import { Cookie } from "tough-cookie";
@@ -20,6 +21,7 @@ export class iCloudAuthenticationStore {
     tknFile: string;
 
 
+    authHeaders: Record<string, string> = AUTH_HEADERS;
     trustToken?: string;
     sessionId?: string;
     sessionToken?: string;
@@ -29,7 +31,7 @@ export class iCloudAuthenticationStore {
 
     constructor(service: iCloudService) {
         this.options = service.options;
-        this._log = service._log;
+        this._log = service._log.bind(service);
         this.tknFile = path.format({ dir: this.options.dataDirectory, base: ".trust-token" });
 
 
@@ -39,6 +41,59 @@ export class iCloudAuthenticationStore {
         Object.defineProperty(this, "scnt", { enumerable: false });
         Object.defineProperty(this, "aasp", { enumerable: false });
         Object.defineProperty(this, "icloudCookies", { enumerable: false });
+    }
+
+    /** Loads the saved session for an account, or the only saved account in this directory. */
+    loadSession(account?: string) {
+        let sessionFile: string;
+        try {
+            if (account) {
+                sessionFile = ".session-" + Buffer.from(account.toLowerCase()).toString("base64url");
+            } else {
+                const files = fs.readdirSync(this.options.dataDirectory).filter(name => name.startsWith(".session-"));
+                if (!files.length) return false;
+                if (files.length > 1) throw new Error("Multiple saved iCloud sessions; specify a username");
+                sessionFile = files[0];
+            }
+            const session = JSON.parse(fs.readFileSync(path.join(this.options.dataDirectory, sessionFile), "utf8"));
+            if (session?.version !== 1 || typeof session.username !== "string" || !session.username ||
+                typeof session.sessionToken !== "string" || !session.sessionToken ||
+                (session.trustToken !== undefined && typeof session.trustToken !== "string") ||
+                sessionFile !== ".session-" + Buffer.from(session.username.toLowerCase()).toString("base64url")) {
+                this._log(LogLevel.Warning, "Ignoring invalid saved iCloud session");
+                return false;
+            }
+            this.options.username = session.username;
+            this.sessionToken = session.sessionToken;
+            this.trustToken = session.trustToken;
+            return true;
+        } catch (e) {
+            if (e.code === "ENOENT") return false;
+            if (e instanceof SyntaxError) {
+                this._log(LogLevel.Warning, "Ignoring unreadable saved iCloud session");
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    /** Saves tokens only. The session token can be exchanged for fresh service cookies. */
+    writeSession() {
+        if (!this.options.saveSession || !this.options.username || !this.sessionToken) return;
+        fs.mkdirSync(this.options.dataDirectory, { recursive: true, mode: 0o700 });
+        const sessionFile = path.join(this.options.dataDirectory, ".session-" + Buffer.from(this.options.username.toLowerCase()).toString("base64url"));
+        const temporaryFile = path.join(this.options.dataDirectory, ".tmp-session." + randomUUID());
+        try {
+            fs.writeFileSync(temporaryFile, JSON.stringify({
+                version: 1,
+                username: this.options.username,
+                sessionToken: this.sessionToken,
+                trustToken: this.trustToken
+            }), { mode: 0o600, flag: "wx" });
+            fs.renameSync(temporaryFile, sessionFile);
+        } finally {
+            fs.rmSync(temporaryFile, { force: true });
+        }
     }
 
     /**
@@ -67,20 +122,21 @@ export class iCloudAuthenticationStore {
 
 
     /**
-     * Processes a successful iCloud sign in response.
+     * Processes an iCloud sign in or MFA response, retaining omitted secrets.
      * Sets this authenticationStore's sessionId, sessionToken, scnt, and aasp properties.
      * @param authResponse The response from the sign in request
      * @returns {boolean} True if the secrets are all present, false otherwise.
      */
     processAuthSecrets(authResponse: Response) {
         try {
-            this.sessionId = authResponse.headers.get("X-Apple-Session-Token");
-            this.sessionToken = this.sessionId;
-            this.scnt = authResponse.headers.get("scnt");
+            this.sessionId = authResponse.headers.get("X-Apple-ID-Session-Id") || this.sessionId;
+            this.sessionToken = authResponse.headers.get("X-Apple-Session-Token") || this.sessionToken;
+            this.scnt = authResponse.headers.get("scnt") || this.scnt;
 
-            const headers = Array.from(authResponse.headers.values());
-            const aaspCookie = headers.find((v) => v.includes("aasp="));
-            this.aasp = aaspCookie.split("aasp=")[1].split(";")[0];
+            for (const header of authResponse.headers.raw()["set-cookie"] || []) {
+                const cookie = Cookie.parse(header);
+                if (cookie?.key === "aasp") this.aasp = cookie.value;
+            }
             return this.validateAuthSecrets();
         } catch (e) {
             this._log(LogLevel.Warning, "Unable to process auth secrets:", e.toString());
@@ -93,10 +149,7 @@ export class iCloudAuthenticationStore {
      * @returns {boolean} True if cookies were found, false otherwise.
      */
     processCloudSetupResponse(cloudSetupResponse: Response) {
-        this.icloudCookies = Array.from(cloudSetupResponse.headers.entries())
-            .filter((v) => v[0].toLowerCase() == "set-cookie")
-            .map((v) => v[1].split(", "))
-            .reduce((a, b) => a.concat(b), [])
+        this.icloudCookies = (cloudSetupResponse.headers.raw()["set-cookie"] || [])
             .map((v) => Cookie.parse(v))
             .filter((v) => !!v);
         return !!this.icloudCookies.length;
@@ -124,7 +177,7 @@ export class iCloudAuthenticationStore {
 
     // Gets the headers required for a MFA request
     getMfaHeaders() {
-        return { ...AUTH_HEADERS, scnt: this.scnt, "X-Apple-ID-Session-Id": this.sessionId, Cookie: "aasp=" + this.aasp };
+        return { ...this.authHeaders, scnt: this.scnt, "X-Apple-ID-Session-Id": this.sessionId, Cookie: "aasp=" + this.aasp };
     }
     // Gets the authentication headers required for a request.
     getHeaders() {

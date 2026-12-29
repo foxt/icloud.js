@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import EventEmitter from "events";
 import fs from "fs";
 import fetch from "node-fetch";
@@ -45,13 +46,17 @@ export interface iCloudServiceSetupOptions {
      * (i.e. Keychain on macOS)
      */
     saveCredentials?: boolean;
+    /** Persist session tokens and try them before password authentication. Defaults to false. */
+    saveSession?: boolean;
+    /** Look up missing credentials in the system keychain. Defaults to true. */
+    useKeychain?: boolean;
     /**
      * Whether to store the trust-token to disk.
      * This allows future logins to be done without MFA.
      */
     trustDevice?: boolean;
     /**
-     * The directory to store the trust-token in.
+     * The directory to store trust tokens and sessions in.
      * Defaults to the ~/.icloud directory.
      */
     dataDirectory?: string;
@@ -233,7 +238,10 @@ export default class iCloudService extends EventEmitter {
         username = username || this.options.username;
         password = password || this.options.password;
 
-        if (!username) {
+        if (this.options.saveSession && await this.restoreSession(username)) return;
+        username = username || this.options.username;
+
+        if (!username && this.options.useKeychain !== false) {
             try {
                 const saved = (await require("keytar").findCredentials("https://idmsa.apple.com"))[0];
                 if (!saved) throw new Error("Username was not provided and could not be found in keychain");
@@ -243,19 +251,23 @@ export default class iCloudService extends EventEmitter {
                 throw new Error("Username was not provided, and unable to use Keytar to find saved credentials" + e.toString());
             }
         }
-        if (typeof (username as any) !== "string") throw new TypeError("authenticate(username?: string, password?: string): 'username' was " + (username || JSON.stringify(username)).toString());
+        if (!username) throw new Error("Username is required; no valid saved session is available");
+        if (typeof username !== "string") throw new TypeError("Username must be a string");
         this.options.username = username;
-        if (!password) {
+        if (!password && this.options.useKeychain !== false) {
             try {
                 password = await require("keytar").findPassword("https://idmsa.apple.com", username);
             } catch (e) {
                 throw new Error("Password was not provided, and unable to use Keytar to find saved credentials" + e.toString());
             }
         }
-        if (typeof (password as any) !== "string") throw new TypeError("authenticate(username?: string, password?: string): 'password' was " + (password || JSON.stringify(password)).toString());
+        if (!password) throw new Error("Password is required; no valid saved session is available");
+        if (typeof password !== "string") throw new TypeError("Password must be a string");
         // hide password from console.log
         Object.defineProperty(this.options, "password", {
             enumerable: false, // hide it from for..in
+            configurable: true,
+            writable: true,
             value: password
         });
         if (!username) throw new Error("Username is required");
@@ -269,18 +281,30 @@ export default class iCloudService extends EventEmitter {
 
         this._setState(iCloudServiceStatus.Started);
         try {
+            // Apple requires the same frame ID throughout sign-in and MFA.
+            const frameId = "auth-" + randomUUID();
+            const headers = this.authStore.authHeaders = {
+                ...AUTH_HEADERS,
+                "X-Apple-Frame-Id": frameId,
+                "X-Apple-OAuth-State": frameId
+            };
             let authEndpoint = "signin";
             let authData = {
                 accountName: this.options.username,
                 trustTokens: this.authStore.trustToken ? [this.authStore.trustToken] : [],
-                rememberMe: this.options.saveCredentials
+                rememberMe: this.options.saveSession || this.options.saveCredentials
             } as any;
             if (this.options.authMethod === "srp") {
                 const authenticator = new GSASRPAuthenticator(username);
                 const initData = await authenticator.getInit();
-                const initResponse = await fetch(AUTH_ENDPOINT + "signin/init", {
-                    headers: AUTH_HEADERS, method: "POST", body: JSON.stringify(initData)
-                }).then((r) => r.json());
+                const response = await fetch(AUTH_ENDPOINT + "signin/init", {
+                    headers, method: "POST", body: JSON.stringify(initData)
+                });
+                if (!response.ok) throw new Error(`Apple sign-in initialization failed (HTTP ${response.status})`);
+                const initResponse = await response.json().catch(error => {
+                    if (error.type !== "invalid-json") throw error;
+                    throw new Error(`Apple sign-in expected JSON (HTTP ${response.status}, ${response.headers.get("content-type") || "unknown content type"})`);
+                });
                 authData = {
                     ...authData,
                     ...(await authenticator.getComplete(password, initResponse))
@@ -290,29 +314,56 @@ export default class iCloudService extends EventEmitter {
                 authData.password = this.options.password;
             }
 
-            const authResponse = await fetch(AUTH_ENDPOINT + authEndpoint + "?isRememberMeEnabled=true", { headers: AUTH_HEADERS, method: "POST", body: JSON.stringify(authData) });
+            const authResponse = await fetch(AUTH_ENDPOINT + authEndpoint + "?isRememberMeEnabled=true", { headers, method: "POST", body: JSON.stringify(authData) });
             if (authResponse.status == 200) {
                 if (this.authStore.processAuthSecrets(authResponse)) {
                     this._setState(iCloudServiceStatus.Trusted);
-                    this._getiCloudCookies();
+                    await this._getiCloudCookies();
                 } else {
                     throw new Error("Unable to process auth response!");
                 }
             } else if (authResponse.status == 409) {
-                if (this.authStore.processAuthSecrets(authResponse))
+                if (this.authStore.processAuthSecrets(authResponse)) {
+                    // Sign-in no longer automatically pushes a code to trusted devices.
+                    const mfaResponse = await fetch(
+                        AUTH_ENDPOINT + "verify/trusteddevice/securitycode",
+                        { headers: this.authStore.getMfaHeaders(), method: "PUT" }
+                    );
+                    if (!mfaResponse.ok)
+                        throw new Error("Unable to request MFA code (HTTP " + mfaResponse.status + ")");
+                    this.authStore.processAuthSecrets(mfaResponse);
                     this._setState(iCloudServiceStatus.MfaRequested);
-                else
+                } else {
                     throw new Error("Unable to process auth response!");
+                }
             } else {
                 if (authResponse.status == 401)
-                    throw new Error("Recieved 401 error. Incorrect password? (" + authResponse.status + ", " + await authResponse.text() + ")");
+                    throw new Error("Apple sign-in failed (HTTP 401). Check your username and password.");
 
-                throw new Error("Invalid status code: " + authResponse.status + ", " + await authResponse.text());
+                throw new Error(`Apple sign-in failed (HTTP ${authResponse.status})`);
             }
         } catch (e) {
             this._setState(iCloudServiceStatus.Error, e);
             throw e;
         }
+    }
+
+    /**
+     * Attempts session-only authentication, without looking up or using a password.
+     * Returns false when no usable session exists. Network/server errors are propagated.
+     */
+    async restoreSession(username = this.options.username): Promise<boolean> {
+        if (!this.authStore.loadSession(username)) return false;
+        if (await this._getiCloudCookies(true)) return true;
+
+        const sessionFile = path.join(this.options.dataDirectory, ".session-" + Buffer.from(this.options.username.toLowerCase()).toString("base64url"));
+        fs.rmSync(sessionFile, { force: true });
+        this.authStore.sessionToken = undefined;
+        this.authStore.icloudCookies = [];
+        this.accountInfo = undefined;
+        this._setState(iCloudServiceStatus.NotStarted);
+        this._log(LogLevel.Info, "Saved iCloud session expired or was rejected; sign in again");
+        return false;
     }
 
     /**
@@ -332,12 +383,20 @@ export default class iCloudService extends EventEmitter {
             AUTH_ENDPOINT + "verify/trusteddevice/securitycode",
             { headers: this.authStore.getMfaHeaders(), method: "POST", body: JSON.stringify(authData) }
         );
-        if (authResponse.status == 204) {
+        // Apple sometimes returns 409 even when the code is accepted. Require
+        // explicit confirmation and a new session token before trusting it.
+        let accepted = authResponse.status === 200 || authResponse.status === 204;
+        if (authResponse.status === 409) {
+            const result = await authResponse.json().catch(() => null);
+            accepted = result?.securityCode?.valid === true && !!authResponse.headers.get("X-Apple-Session-Token");
+        }
+        if (accepted) {
+            this.authStore.processAuthSecrets(authResponse);
             this._setState(iCloudServiceStatus.Authenticated);
-            if (this.options.trustDevice) this._getTrustToken().then(this._getiCloudCookies.bind(this));
-            else this._getiCloudCookies();
+            if (this.options.trustDevice) await this._getTrustToken();
+            await this._getiCloudCookies();
         } else {
-            throw new Error("Invalid status code: " + authResponse.status + " " + await authResponse.text());
+            throw new Error("Unable to verify MFA code (HTTP " + authResponse.status + ")");
         }
     }
 
@@ -357,20 +416,27 @@ export default class iCloudService extends EventEmitter {
     }
 
 
-    private async _getiCloudCookies() {
+    private async _getiCloudCookies(restoringSession = false): Promise<boolean> {
         try {
             const data = {
                 dsWebAuthToken: this.authStore.sessionToken,
                 trustToken: this.authStore.trustToken
             };
             const response = await fetch(SETUP_ENDPOINT, { headers: DEFAULT_HEADERS, method: "POST", body: JSON.stringify(data) });
+            if (response.headers.get("content-type")?.toLowerCase().startsWith("text/html"))
+                throw new Error(`iCloud account login returned HTML (HTTP ${response.status})`);
+            if (restoringSession && [401, 403, 421].includes(response.status)) return false;
             if (response.status == 200) {
+                const accountInfo = await response.json();
+                if (accountInfo.hsaChallengeRequired) {
+                    if (restoringSession) return false;
+                    throw new Error("iCloud requires MFA before this session can be used");
+                }
+                if (!accountInfo.dsInfo || !accountInfo.webservices) throw new Error("Invalid iCloud account response");
                 if (this.authStore.processCloudSetupResponse(response)) {
-                    try {
-                        this.accountInfo = await response.json();
-                    } catch (e) {
-                        this._log(LogLevel.Warning, "Could not get account info:", e);
-                    }
+                    this.accountInfo = accountInfo;
+                    this.authStore.sessionToken = response.headers.get("X-Apple-Session-Token") || this.authStore.sessionToken;
+                    this.authStore.trustToken = response.headers.get("X-Apple-TwoSV-Trust-Token") || this.authStore.trustToken;
 
                     try {
                         await this.checkPCS();
@@ -379,12 +445,14 @@ export default class iCloudService extends EventEmitter {
                     }
 
 
+                    this.authStore.writeSession();
                     this._setState(iCloudServiceStatus.Ready);
                     try {
-                        if (this.options.saveCredentials) require("keytar").setPassword("https://idmsa.apple.com", this.options.username, this.options.password);
+                        if (!restoringSession && this.options.saveCredentials) await require("keytar").setPassword("https://idmsa.apple.com", this.options.username, this.options.password);
                     } catch (e) {
                         this._log(LogLevel.Warning, "Unable to save account credentials:", e);
                     }
+                    return true;
                 } else {
                     throw new Error("Unable to process cloud setup response!");
                 }
