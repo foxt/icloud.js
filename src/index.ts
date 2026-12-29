@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import EventEmitter from "events";
 import fs from "fs";
 import fetch from "node-fetch";
@@ -279,6 +280,13 @@ export default class iCloudService extends EventEmitter {
 
         this._setState(iCloudServiceStatus.Started);
         try {
+            // Apple requires the same frame ID throughout sign-in and MFA.
+            const frameId = "auth-" + randomUUID();
+            const headers = this.authStore.authHeaders = {
+                ...AUTH_HEADERS,
+                "X-Apple-Frame-Id": frameId,
+                "X-Apple-OAuth-State": frameId
+            };
             let authEndpoint = "signin";
             let authData = {
                 accountName: this.options.username,
@@ -288,9 +296,14 @@ export default class iCloudService extends EventEmitter {
             if (this.options.authMethod === "srp") {
                 const authenticator = new GSASRPAuthenticator(username);
                 const initData = await authenticator.getInit();
-                const initResponse = await fetch(AUTH_ENDPOINT + "signin/init", {
-                    headers: AUTH_HEADERS, method: "POST", body: JSON.stringify(initData)
-                }).then((r) => r.json());
+                const response = await fetch(AUTH_ENDPOINT + "signin/init", {
+                    headers, method: "POST", body: JSON.stringify(initData)
+                });
+                if (!response.ok) throw new Error(`Apple sign-in initialization failed (HTTP ${response.status})`);
+                const initResponse = await response.json().catch(error => {
+                    if (error.type !== "invalid-json") throw error;
+                    throw new Error(`Apple sign-in expected JSON (HTTP ${response.status}, ${response.headers.get("content-type") || "unknown content type"})`);
+                });
                 authData = {
                     ...authData,
                     ...(await authenticator.getComplete(password, initResponse))
@@ -300,7 +313,7 @@ export default class iCloudService extends EventEmitter {
                 authData.password = this.options.password;
             }
 
-            const authResponse = await fetch(AUTH_ENDPOINT + authEndpoint + "?isRememberMeEnabled=true", { headers: AUTH_HEADERS, method: "POST", body: JSON.stringify(authData) });
+            const authResponse = await fetch(AUTH_ENDPOINT + authEndpoint + "?isRememberMeEnabled=true", { headers, method: "POST", body: JSON.stringify(authData) });
             if (authResponse.status == 200) {
                 if (this.authStore.processAuthSecrets(authResponse)) {
                     this._setState(iCloudServiceStatus.Trusted);
@@ -324,9 +337,9 @@ export default class iCloudService extends EventEmitter {
                 }
             } else {
                 if (authResponse.status == 401)
-                    throw new Error("Recieved 401 error. Incorrect password? (" + authResponse.status + ", " + await authResponse.text() + ")");
+                    throw new Error("Apple sign-in failed (HTTP 401). Check your username and password.");
 
-                throw new Error("Invalid status code: " + authResponse.status + ", " + await authResponse.text());
+                throw new Error(`Apple sign-in failed (HTTP ${authResponse.status})`);
             }
         } catch (e) {
             this._setState(iCloudServiceStatus.Error, e);
@@ -409,6 +422,8 @@ export default class iCloudService extends EventEmitter {
                 trustToken: this.authStore.trustToken
             };
             const response = await fetch(SETUP_ENDPOINT, { headers: DEFAULT_HEADERS, method: "POST", body: JSON.stringify(data) });
+            if (response.headers.get("content-type")?.toLowerCase().startsWith("text/html"))
+                throw new Error(`iCloud account login returned HTML (HTTP ${response.status})`);
             if (restoringSession && [401, 403, 421].includes(response.status)) return false;
             if (response.status == 200) {
                 const accountInfo = await response.json();

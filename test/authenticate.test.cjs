@@ -18,7 +18,7 @@ require.cache[require.resolve("node-fetch")].exports = async (url, options = {})
     assert.ok(expected, `Unexpected request: ${url}`);
     assert.equal(new URL(url).pathname, expected.path);
     assert.equal(options.method || "GET", expected.method);
-    return new Response(expected.body === undefined ? null : JSON.stringify(expected.body), {
+    return new Response(expected.rawBody ?? JSON.stringify(expected.body), {
         status: expected.status,
         headers: expected.headers
     });
@@ -119,6 +119,37 @@ for (const status of [200, 204, 409]) {
         assert.deepEqual(JSON.parse(requests[5].body), { dsWebAuthToken: "trusted-token", trustToken: "trust-token" });
         assert.equal(icloud.status, "Ready");
         assert.equal(await readFile(`${icloud.authStore.tknFile}-${Buffer.from("test@example.com").toString("base64")}`, "utf8"), "trust-token");
+    });
+}
+
+test("keeps a unique frame per sign-in through MFA and device trust", async () => {
+    const secondLogin = responses.slice();
+    await icloud.authenticate();
+    await icloud.provideMfaCode("012345");
+    const frame = requests[0].headers["X-Apple-Frame-Id"];
+    assert.ok(frame);
+    for (const request of requests.slice(0, 5)) {
+        assert.equal(request.headers["X-Apple-Frame-Id"], frame);
+        assert.equal(request.headers["X-Apple-OAuth-State"], frame);
+    }
+    assert.equal(requests[5].headers["X-Apple-Frame-Id"], undefined);
+    responses = secondLogin;
+    await icloud.authenticate();
+    assert.notEqual(requests[7].headers["X-Apple-Frame-Id"], frame);
+});
+
+for (const status of [503, 200]) {
+    test(`reports HTTP ${status} without exposing sign-in HTML or attempting a password proof`, async () => {
+        responses[0] = {
+            path: "/appleauth/auth/signin/init", method: "POST", status,
+            headers: { "content-type": "text/html" }, rawBody: "<html>private details</html>"
+        };
+        await assert.rejects(icloud.authenticate(), error => {
+            assert.match(error.message, new RegExp("HTTP " + status));
+            assert.doesNotMatch(error.message, /<html>|private details|Unexpected token/);
+            return true;
+        });
+        assert.equal(requests.length, 1);
     });
 }
 
@@ -259,6 +290,19 @@ for (const status of [429, 500]) {
         assert.equal((await readdir(directory)).length, 1);
     });
 }
+
+test("an HTML error page does not invalidate a saved session", async () => {
+    icloud.options.saveSession = true;
+    icloud.authStore.sessionToken = "saved-token";
+    icloud.authStore.writeSession();
+    responses = [{
+        path: "/setup/ws/1/accountLogin", method: "POST", status: 403,
+        headers: { "content-type": "text/html; charset=utf-8" }, rawBody: "<html>Forbidden</html>"
+    }];
+    await assert.rejects(icloud.authenticate(), /HTML .*HTTP 403/);
+    assert.equal(requests.length, 1);
+    assert.equal((await readdir(directory)).length, 1);
+});
 
 test("does not save sessions unless enabled", async () => {
     await icloud.authenticate();

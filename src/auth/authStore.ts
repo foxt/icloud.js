@@ -21,6 +21,7 @@ export class iCloudAuthenticationStore {
     tknFile: string;
 
 
+    authHeaders: Record<string, string> = AUTH_HEADERS;
     trustToken?: string;
     sessionId?: string;
     sessionToken?: string;
@@ -176,7 +177,7 @@ export class iCloudAuthenticationStore {
 
     // Gets the headers required for a MFA request
     getMfaHeaders() {
-        return { ...AUTH_HEADERS, scnt: this.scnt, "X-Apple-ID-Session-Id": this.sessionId, Cookie: "aasp=" + this.aasp };
+        return { ...this.authHeaders, scnt: this.scnt, "X-Apple-ID-Session-Id": this.sessionId, Cookie: "aasp=" + this.aasp };
     }
     // Gets the authentication headers required for a request.
     getHeaders() {
